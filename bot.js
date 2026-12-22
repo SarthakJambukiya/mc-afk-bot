@@ -2,10 +2,33 @@ const http = require('http');
 const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
+// 20 normal-looking usernames ki list (bari-bari rotate honge)
+const USERNAMES = [
+  'solarplay',
+  'Rohan_MC',
+  'AaravPlays',
+  'Karan_YT',
+  'VikramCraft',
+  'Nikhil_X',
+  'DevMiner',
+  'Siddharth07',
+  'ArjunBlock',
+  'Priya_Builds',
+  'KabirPlays',
+  'Meet_Gamer',
+  'Parth_MC',
+  'HarshCraft',
+  'Tushar_99',
+  'Yash_Live',
+  'OmkarPlays',
+  'Kunal_XD',
+  'Rajveer_MC',
+  'AnkitMiner'
+];
+
 const CONFIG = {
   host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
   port: Number(process.env.MC_PORT || 25565),
-  username: process.env.MC_USERNAME || 'solarplay',
   version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
   auth: process.env.MC_AUTH || 'offline',     // 'offline' ya 'microsoft'
   timezone: process.env.TZ_NAME || 'Asia/Kolkata',
@@ -16,6 +39,9 @@ const CONFIG = {
   timerAnnounceInterval: 20,  // har 20 seconds mein chat timer
   postCountdownCooldownMs: 15000
 };
+
+let currentNameIndex = 0;
+let activeUsername = USERNAMES[currentNameIndex];
 
 let bot = null;
 let isConnecting = false;
@@ -34,6 +60,13 @@ http.createServer((req, res) => {
 }).listen(port, () => {
   console.log(`Keep-alive server listening on port ${port}`);
 });
+
+function getNextUsername() {
+  currentNameIndex = (currentNameIndex + 1) % USERNAMES.length;
+  activeUsername = USERNAMES[currentNameIndex];
+  console.log(`Next reconnect username set to: ${activeUsername}`);
+  return activeUsername;
+}
 
 function getCurrentHourInTimezone() {
   const formatter = new Intl.DateTimeFormat('en-US', {
@@ -81,11 +114,11 @@ function clearTimers() {
 
 function getRealPlayers() {
   if (!bot || !bot.players) return [];
-  return Object.keys(bot.players).filter((name) => name !== CONFIG.username);
+  return Object.keys(bot.players).filter((name) => name !== activeUsername);
 }
 
 function startPlayerCountdown(playerName) {
-  if (countdownInterval) return; // countdown already chal raha hai
+  if (countdownInterval) return;
 
   try {
     bot.chat(`Welcome, ${playerName}! 5 minute ka countdown start ho gaya hai.`);
@@ -128,11 +161,12 @@ function schedulePeriodicReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   const minutes = randomBetween(50, 60);
   const ms = minutes * 60 * 1000;
-  console.log(`Normal reconnect scheduled in ${minutes} minutes.`);
+  console.log(`Normal reconnect (with new name) scheduled in ${minutes} minutes.`);
 
   reconnectTimer = setTimeout(() => {
     if (!bot) return;
-    console.log('Periodic reconnect: bot disconnect kar raha hai...');
+    console.log('Periodic reconnect: naam change karke rejoin kar raha hai...');
+    getNextUsername(); // agla username set karo
     clearTimers();
     bot.quit('Periodic 50-60 min reconnect');
   }, ms);
@@ -242,28 +276,27 @@ function startBot() {
   if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
 
   isConnecting = true;
-  console.log('Bot join kar raha hai...');
+  console.log(`Bot join kar raha hai as: ${activeUsername}`);
 
   bot = mineflayer.createBot({
     host: CONFIG.host,
     port: CONFIG.port,
-    username: CONFIG.username,
+    username: activeUsername,
     version: CONFIG.version || false,
     auth: CONFIG.auth
   });
 
   bot.once('spawn', () => {
     isConnecting = false;
-    console.log(`${CONFIG.username} spawn ho gaya.`);
+    console.log(`${activeUsername} spawn ho gaya.`);
 
-    // Agar bot join hote hi koi real player pehle se andar ho
     const existingPlayers = getRealPlayers();
     if (existingPlayers.length > 0) {
       startPlayerCountdown(existingPlayers[0]);
     }
 
     bot.on('playerJoined', (player) => {
-      if (!player || player.username === CONFIG.username) return;
+      if (!player || player.username === activeUsername) return;
       console.log(`Player join hua: ${player.username}`);
       startPlayerCountdown(player.username);
     });
@@ -316,7 +349,6 @@ async function checkServer() {
     const online = status.players.online;
     console.log(`Online players: ${online}`);
 
-    // Jab player leave karke server 0 par aaye (ya periodic reconnect ke baad empty ho), bot join karega
     if (online === 0) {
       startBot();
     }
