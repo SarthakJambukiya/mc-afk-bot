@@ -3,7 +3,7 @@ const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
+  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
   port: Number(process.env.MC_PORT || 25565),
   username: process.env.MC_USERNAME || 'AFK_Bot',
   version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
