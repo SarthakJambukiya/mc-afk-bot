@@ -8,15 +8,25 @@ const CONFIG = {
   username: process.env.MC_USERNAME || 'solarplay',
   version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
   auth: process.env.MC_AUTH || 'offline',     // 'offline' ya 'microsoft'
+  timezone: process.env.TZ_NAME || 'Asia/Kolkata',
+  sleepStartHour: 22, // 10:00 PM real time
+  sleepEndHour: 6,    // 6:00 AM real time
   checkInterval: 10000,
-  antiAfkInterval: 30000
+  countdownSeconds: 300,      // 5 minutes
+  timerAnnounceInterval: 20,  // har 20 seconds mein chat timer
+  postCountdownCooldownMs: 15000
 };
 
 let bot = null;
 let isConnecting = false;
-let antiAfkTimer = null;
+let behaviorTimer = null;
+let reconnectTimer = null;
+let countdownInterval = null;
+let countdownEndTime = null;
+let isSleepingRoutine = false;
+let countdownEndedAt = 0;
 
-// Render ke liye HTTP health-check server
+// Render ke liye HTTP keep-alive server
 const port = process.env.PORT || 3000;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -25,22 +35,214 @@ http.createServer((req, res) => {
   console.log(`Keep-alive server listening on port ${port}`);
 });
 
-function clearAntiAfk() {
-  if (antiAfkTimer) {
-    clearInterval(antiAfkTimer);
-    antiAfkTimer = null;
+function getCurrentHourInTimezone() {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: CONFIG.timezone,
+    hour: '2-digit',
+    hour12: false
+  });
+  return Number(formatter.format(new Date()));
+}
+
+function isQuietHours() {
+  const hour = getCurrentHourInTimezone();
+  return hour >= CONFIG.sleepStartHour || hour < CONFIG.sleepEndHour;
+}
+
+function randomBetween(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function formatTime(totalSec) {
+  const s = Math.max(0, totalSec);
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
+function clearTimers() {
+  if (behaviorTimer) {
+    clearTimeout(behaviorTimer);
+    behaviorTimer = null;
+  }
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (countdownInterval) {
+    clearInterval(countdownInterval);
+    countdownInterval = null;
+  }
+  countdownEndTime = null;
+  if (bot) {
+    bot.clearControlStates();
   }
 }
 
-function getRealPlayerCount() {
-  if (!bot || !bot.players) return 0;
-  return Object.keys(bot.players).filter((name) => name !== CONFIG.username).length;
+function getRealPlayers() {
+  if (!bot || !bot.players) return [];
+  return Object.keys(bot.players).filter((name) => name !== CONFIG.username);
+}
+
+function startPlayerCountdown(playerName) {
+  if (countdownInterval) return; // countdown already chal raha hai
+
+  try {
+    bot.chat(`Welcome, ${playerName}! 5 minute ka countdown start ho gaya hai.`);
+  } catch (_) {}
+
+  countdownEndTime = Date.now() + CONFIG.countdownSeconds * 1000;
+
+  countdownInterval = setInterval(() => {
+    if (!bot) {
+      clearInterval(countdownInterval);
+      countdownInterval = null;
+      return;
+    }
+
+    const remainingSec = Math.ceil((countdownEndTime - Date.now()) / 1000);
+
+    if (remainingSec <= 0) {
+      clearInterval(countdownInterval);
+      countdownInterval = null;
+      countdownEndedAt = Date.now();
+      try {
+        bot.chat('5 minute complete! Main disconnect ho raha hoon.');
+      } catch (_) {}
+      setTimeout(() => {
+        if (bot) {
+          clearTimers();
+          bot.quit('5-minute player countdown complete');
+        }
+      }, 400);
+      return;
+    }
+
+    try {
+      bot.chat(`Timer: ${formatTime(remainingSec)} bacha hai.`);
+    } catch (_) {}
+  }, CONFIG.timerAnnounceInterval * 1000);
+}
+
+function schedulePeriodicReconnect() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  const minutes = randomBetween(50, 60);
+  const ms = minutes * 60 * 1000;
+  console.log(`Normal reconnect scheduled in ${minutes} minutes.`);
+
+  reconnectTimer = setTimeout(() => {
+    if (!bot) return;
+    console.log('Periodic reconnect: bot disconnect kar raha hai...');
+    clearTimers();
+    bot.quit('Periodic 50-60 min reconnect');
+  }, ms);
+}
+
+function findNearbyBed() {
+  if (!bot || !bot.entity) return null;
+  const bedIds = Object.values(bot.registry.blocksByName)
+    .filter((b) => b.name.endsWith('_bed'))
+    .map((b) => b.id);
+
+  return bot.findBlock({
+    matching: bedIds,
+    maxDistance: 12
+  });
+}
+
+async function trySleepAtNight() {
+  if (!bot || !bot.entity || isSleepingRoutine || bot.isSleeping) return;
+
+  const timeOfDay = bot.time ? bot.time.timeOfDay : 0;
+  const isNight = timeOfDay >= 12541 && timeOfDay <= 23459;
+  if (!isNight) return;
+
+  const bed = findNearbyBed();
+  if (!bed) return;
+
+  isSleepingRoutine = true;
+  if (behaviorTimer) {
+    clearTimeout(behaviorTimer);
+    behaviorTimer = null;
+  }
+  bot.clearControlStates();
+
+  try {
+    const center = bed.position.offset(0.5, 0.5, 0.5);
+    await bot.lookAt(center, true);
+
+    const dist = bot.entity.position.distanceTo(center);
+    if (dist > 2.5) {
+      bot.setControlState('forward', true);
+      await new Promise((r) => setTimeout(r, 700));
+      bot.clearControlStates();
+    }
+
+    await bot.sleep(bed);
+    console.log('Raat ho gayi, bot bed par so gaya.');
+  } catch (_) {
+    // Bed occupied/unreachable ho to ignore
+  } finally {
+    isSleepingRoutine = false;
+  }
+}
+
+function randomRoamStep() {
+  if (!bot || !bot.entity || bot.isSleeping) return;
+
+  const directions = ['forward', 'back', 'left', 'right'];
+  const dir = directions[randomBetween(0, directions.length - 1)];
+  const moveMs = randomBetween(350, 1100);
+
+  const yaw = Math.random() * Math.PI * 2;
+  const pitch = (Math.random() - 0.5) * 0.6;
+  bot.look(yaw, pitch, false);
+
+  bot.setControlState(dir, true);
+  if (Math.random() < 0.35) {
+    bot.setControlState('jump', true);
+  }
+
+  setTimeout(() => {
+    if (!bot) return;
+    bot.clearControlStates();
+    if (Math.random() < 0.3) {
+      bot.swingArm('right'); // sirf air swing, block break nahi
+    }
+  }, moveMs);
+}
+
+function scheduleNextAction() {
+  if (behaviorTimer) clearTimeout(behaviorTimer);
+  if (!bot) return;
+
+  const delay = randomBetween(6000, 18000);
+  behaviorTimer = setTimeout(async () => {
+    if (!bot) return;
+
+    if (isQuietHours()) {
+      console.log('10:00 PM+ real time: bot leave kar raha hai.');
+      clearTimers();
+      bot.quit('Quiet hours (10 PM - 6 AM IST)');
+      return;
+    }
+
+    await trySleepAtNight();
+
+    if (!bot.isSleeping) {
+      randomRoamStep();
+    }
+
+    scheduleNextAction();
+  }, delay);
 }
 
 function startBot() {
-  if (bot || isConnecting) return;
+  if (bot || isConnecting || isQuietHours()) return;
+  if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
+
   isConnecting = true;
-  console.log('0 players detected. Bot join kar raha hai...');
+  console.log('Bot join kar raha hai...');
 
   bot = mineflayer.createBot({
     host: CONFIG.host,
@@ -52,32 +254,44 @@ function startBot() {
 
   bot.once('spawn', () => {
     isConnecting = false;
-    console.log(`${CONFIG.username} server mein spawn ho gaya.`);
+    console.log(`${CONFIG.username} spawn ho gaya.`);
 
-    clearAntiAfk();
-    antiAfkTimer = setInterval(() => {
-      if (!bot) return;
-      bot.setControlState('jump', true);
-      setTimeout(() => bot && bot.setControlState('jump', false), 300);
-    }, CONFIG.antiAfkInterval);
-  });
+    // Agar bot join hote hi koi real player pehle se andar ho
+    const existingPlayers = getRealPlayers();
+    if (existingPlayers.length > 0) {
+      startPlayerCountdown(existingPlayers[0]);
+    }
 
-  bot.on('playerJoined', (player) => {
-    if (!player || player.username === CONFIG.username) return;
-    console.log(`Real player join hua (${player.username}). Bot leave kar raha hai...`);
-    clearAntiAfk();
-    bot.quit('Real player joined');
+    bot.on('playerJoined', (player) => {
+      if (!player || player.username === CONFIG.username) return;
+      console.log(`Player join hua: ${player.username}`);
+      startPlayerCountdown(player.username);
+    });
+
+    bot.on('time', () => {
+      if (bot && !bot.isSleeping) {
+        trySleepAtNight();
+      }
+    });
+
+    bot.on('wake', () => {
+      console.log('Subah ho gayi, bot bed se uth gaya.');
+      scheduleNextAction();
+    });
+
+    scheduleNextAction();
+    schedulePeriodicReconnect();
   });
 
   bot.on('end', (reason) => {
-    clearAntiAfk();
+    clearTimers();
     console.log('Bot disconnected:', reason);
     bot = null;
     isConnecting = false;
   });
 
   bot.on('error', (err) => {
-    clearAntiAfk();
+    clearTimers();
     console.log('Bot error:', err.message);
     bot = null;
     isConnecting = false;
@@ -85,19 +299,24 @@ function startBot() {
 }
 
 async function checkServer() {
-  if (bot || isConnecting) {
-    if (getRealPlayerCount() > 0 && bot) {
-      clearAntiAfk();
-      bot.quit('Real player present');
+  if (isQuietHours()) {
+    if (bot) {
+      console.log('Quiet hours start: bot disconnect kar raha hai.');
+      clearTimers();
+      bot.quit('Quiet hours');
     }
     return;
   }
+
+  if (bot || isConnecting) return;
+  if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
 
   try {
     const status = await util.status(CONFIG.host, CONFIG.port, { timeout: 5000 });
     const online = status.players.online;
     console.log(`Online players: ${online}`);
 
+    // Jab player leave karke server 0 par aaye (ya periodic reconnect ke baad empty ho), bot join karega
     if (online === 0) {
       startBot();
     }
