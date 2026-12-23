@@ -1,22 +1,22 @@
 const mineflayer = require('mineflayer');
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
+  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
   auth: process.env.MC_AUTH || 'offline',     // 'offline' ya 'microsoft'
-  reconnectDelayMs: 5000
+  reconnectDelayMs: 4000
 };
 
-// Pehle wale sabhi 20 names
+// Whitelist wale 20 names (Rohan_mc ka casing whitelist.json ke hisaab se rakha hai)
 const TEST_NAMES = [
   'solarplay',
-  'Rohan_MC',
+  'Rohan_mc',
   'AaravPlays',
   'Karan_YT',
   'VikramCraft',
   'Nikhil_X',
-  'DevMiner',
+  'devminer',
   'Siddharth07',
   'ArjunBlock',
   'Priya_Builds',
@@ -27,7 +27,7 @@ const TEST_NAMES = [
   'Tushar_99',
   'Yash_Live',
   'OmkarPlays',
-  'Kunal_XD',
+  'KUNAL_XD',
   'Rajveer_MC',
   'AnkitMiner'
 ];
@@ -35,9 +35,10 @@ const TEST_NAMES = [
 let index = 0;
 let bot = null;
 let switching = false;
+let switchTimer = null;
 
 function isBotOp(clientBot) {
-  const player = clientBot.players?.[clientBot.username];
+  const player = clientBot?.players?.[clientBot.username];
   if (!player) return false;
   return Boolean(
     player.isOp ||
@@ -48,21 +49,29 @@ function isBotOp(clientBot) {
 function triggerSwitch(reason) {
   if (switching || !bot) return;
   switching = true;
-  console.log(`[${bot.username}] Switch triggered: ${reason}`);
 
-  index = (index + 1) % TEST_NAMES.length;
   const current = bot;
-  bot = null;
+  const currentName = current.username;
+  console.log(`[${currentName}] OP/Creative mil gaya -> disconnect (${reason})`);
 
+  // Agla naam fix karo (sirf 1 baar)
+  index = (index + 1) % TEST_NAMES.length;
+  console.log(`[NEXT] Agla naam: ${TEST_NAMES[index]}`);
+
+  bot = null;
   try {
+    current.removeAllListeners();
     current.quit(reason);
   } catch (_) {}
+
+  clearTimeout(switchTimer);
+  switchTimer = setTimeout(startTestBot, CONFIG.reconnectDelayMs);
 }
 
 function startTestBot() {
   const username = TEST_NAMES[index];
   switching = false;
-  console.log(`\nConnecting as: ${username}`);
+  console.log(`\n[${index + 1}/${TEST_NAMES.length}] Connecting as: ${username}`);
 
   bot = mineflayer.createBot({
     host: CONFIG.host,
@@ -73,52 +82,61 @@ function startTestBot() {
   });
 
   bot.once('spawn', () => {
-    console.log(`[${username}] Spawned! GameMode: ${bot.game.gameMode}`);
+    if (!bot) return;
+    console.log(`[${username}] Spawned! Gamemode: ${bot.game.gameMode}`);
 
     if (bot.game.gameMode === 'creative') {
-      triggerSwitch('Already in creative mode');
+      triggerSwitch('Spawned in creative');
       return;
     }
     if (isBotOp(bot)) {
-      triggerSwitch('Already OP');
+      triggerSwitch('Spawned as OP');
     }
   });
 
-  // Gamemode change detect (e.g. /gamemode creative)
+  // /gamemode creative detect
   bot.on('game', () => {
-    if (!bot) return;
-    console.log(`[${bot.username}] GameMode update: ${bot.game.gameMode}`);
+    if (!bot || switching) return;
+    console.log(`[${username}] Gamemode update: ${bot.game.gameMode}`);
     if (bot.game.gameMode === 'creative') {
       triggerSwitch('Gamemode changed to creative');
     }
   });
 
-  // OP / permission change detect (e.g. /op)
+  // /op detect (player list permission update)
   bot.on('playerUpdated', (player) => {
-    if (!bot || !player || player.username !== username) return;
+    if (!bot || switching || !player || player.username !== username) return;
     if (isBotOp(bot)) {
-      triggerSwitch('Player became OP');
+      triggerSwitch('OP granted');
     }
   });
 
-  // Chat/system message fallback
+  // Chat/system message fallback (agar OP ya Creative broadcast aaye)
   bot.on('message', (jsonMsg) => {
-    if (!bot) return;
+    if (!bot || switching) return;
     const text = jsonMsg.toString().toLowerCase();
     const u = username.toLowerCase();
-    if (
-      (text.includes(`made ${u} a server operator`) || text.includes(`opped ${u}`)) ||
-      (text.includes(`set own game mode to creative`) && text.includes(u)) ||
-      (text.includes(`game mode of ${u}`) && text.includes('creative'))
-    ) {
-      triggerSwitch('OP/Creative detected via chat');
+
+    const opMatch =
+      text.includes(`made ${u} a server operator`) ||
+      text.includes(`opped ${u}`);
+
+    const creativeMatch =
+      (text.includes('creative') && (text.includes(u) || text.includes('own game mode')));
+
+    if (opMatch) {
+      triggerSwitch('OP detected in chat');
+    } else if (creativeMatch) {
+      triggerSwitch('Creative detected in chat');
     }
   });
 
   bot.on('end', (reason) => {
-    console.log(`[${username}] Disconnected: ${reason}`);
+    if (switching) return; // triggerSwitch ne already next join schedule kar diya
+    console.log(`[${username}] Disconnected without OP/Creative: ${reason}`);
     bot = null;
-    setTimeout(startTestBot, CONFIG.reconnectDelayMs);
+    clearTimeout(switchTimer);
+    switchTimer = setTimeout(startTestBot, CONFIG.reconnectDelayMs);
   });
 
   bot.on('error', (err) => {
