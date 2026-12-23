@@ -2,15 +2,15 @@ const http = require('http');
 const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
-// 20 whitelisted names (whitelist.json casing ke hisaab se sync)
+// 20 normal-looking usernames ki list (bari-bari rotate honge)
 const USERNAMES = [
   'solarplay',
-  'Rohan_mc',
+  'Rohan_MC',
   'AaravPlays',
   'Karan_YT',
   'VikramCraft',
   'Nikhil_X',
-  'devminer',
+  'DevMiner',
   'Siddharth07',
   'ArjunBlock',
   'Priya_Builds',
@@ -21,13 +21,13 @@ const USERNAMES = [
   'Tushar_99',
   'Yash_Live',
   'OmkarPlays',
-  'KUNAL_XD',
+  'Kunal_XD',
   'Rajveer_MC',
   'AnkitMiner'
 ];
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
+  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
   auth: process.env.MC_AUTH || 'offline',     // 'offline' ya 'microsoft'
@@ -37,8 +37,7 @@ const CONFIG = {
   checkInterval: 10000,
   countdownSeconds: 300,      // 5 minutes
   timerAnnounceInterval: 20,  // har 20 seconds mein chat timer
-  postCountdownCooldownMs: 15000,
-  privilegeSwitchCooldownMs: 8000
+  postCountdownCooldownMs: 15000
 };
 
 let currentNameIndex = 0;
@@ -46,14 +45,12 @@ let activeUsername = USERNAMES[currentNameIndex];
 
 let bot = null;
 let isConnecting = false;
-let isSwitchingPrivilege = false;
 let behaviorTimer = null;
 let reconnectTimer = null;
 let countdownInterval = null;
 let countdownEndTime = null;
 let isSleepingRoutine = false;
 let countdownEndedAt = 0;
-let privilegeCooldownUntil = 0;
 
 // Render ke liye HTTP keep-alive server
 const port = process.env.PORT || 3000;
@@ -67,7 +64,7 @@ http.createServer((req, res) => {
 function getNextUsername() {
   currentNameIndex = (currentNameIndex + 1) % USERNAMES.length;
   activeUsername = USERNAMES[currentNameIndex];
-  console.log(`Next username set to: ${activeUsername}`);
+  console.log(`Next reconnect username set to: ${activeUsername}`);
   return activeUsername;
 }
 
@@ -113,35 +110,6 @@ function clearTimers() {
   if (bot) {
     bot.clearControlStates();
   }
-}
-
-function isBotOp(clientBot) {
-  const player = clientBot?.players?.[clientBot.username];
-  if (!player) return false;
-  return Boolean(
-    player.isOp ||
-    (typeof player.permissionLevel === 'number' && player.permissionLevel >= 2)
-  );
-}
-
-function switchOnPrivilege(reason) {
-  if (!bot || isSwitchingPrivilege) return;
-  isSwitchingPrivilege = true;
-
-  const current = bot;
-  const prevName = current.username;
-  console.log(`[${prevName}] OP/Creative detect hua (${reason}). Agle naam par switch kar raha hai...`);
-
-  getNextUsername();
-  privilegeCooldownUntil = Date.now() + CONFIG.privilegeSwitchCooldownMs;
-  clearTimers();
-  bot = null;
-  isConnecting = false;
-
-  try {
-    current.removeAllListeners();
-    current.quit(reason);
-  } catch (_) {}
 }
 
 function getRealPlayers() {
@@ -198,7 +166,7 @@ function schedulePeriodicReconnect() {
   reconnectTimer = setTimeout(() => {
     if (!bot) return;
     console.log('Periodic reconnect: naam change karke rejoin kar raha hai...');
-    getNextUsername();
+    getNextUsername(); // agla username set karo
     clearTimers();
     bot.quit('Periodic 50-60 min reconnect');
   }, ms);
@@ -306,10 +274,8 @@ function scheduleNextAction() {
 function startBot() {
   if (bot || isConnecting || isQuietHours()) return;
   if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
-  if (Date.now() < privilegeCooldownUntil) return;
 
   isConnecting = true;
-  isSwitchingPrivilege = false;
   console.log(`Bot join kar raha hai as: ${activeUsername}`);
 
   bot = mineflayer.createBot({
@@ -322,16 +288,7 @@ function startBot() {
 
   bot.once('spawn', () => {
     isConnecting = false;
-    console.log(`${activeUsername} spawn ho gaya. Gamemode: ${bot.game.gameMode}`);
-
-    if (bot.game.gameMode === 'creative') {
-      switchOnPrivilege('Spawned in creative');
-      return;
-    }
-    if (isBotOp(bot)) {
-      switchOnPrivilege('Spawned as OP');
-      return;
-    }
+    console.log(`${activeUsername} spawn ho gaya.`);
 
     const existingPlayers = getRealPlayers();
     if (existingPlayers.length > 0) {
@@ -342,33 +299,6 @@ function startBot() {
       if (!player || player.username === activeUsername) return;
       console.log(`Player join hua: ${player.username}`);
       startPlayerCountdown(player.username);
-    });
-
-    bot.on('game', () => {
-      if (!bot || isSwitchingPrivilege) return;
-      if (bot.game.gameMode === 'creative') {
-        switchOnPrivilege('Gamemode changed to creative');
-      }
-    });
-
-    bot.on('playerUpdated', (player) => {
-      if (!bot || isSwitchingPrivilege || !player || player.username !== activeUsername) return;
-      if (isBotOp(bot)) {
-        switchOnPrivilege('Player became OP');
-      }
-    });
-
-    bot.on('message', (jsonMsg) => {
-      if (!bot || isSwitchingPrivilege) return;
-      const text = jsonMsg.toString().toLowerCase();
-      const u = activeUsername.toLowerCase();
-      if (
-        text.includes(`made ${u} a server operator`) ||
-        text.includes(`opped ${u}`) ||
-        (text.includes('creative') && (text.includes(u) || text.includes('own game mode')))
-      ) {
-        switchOnPrivilege('OP/Creative detected via chat');
-      }
     });
 
     bot.on('time', () => {
@@ -413,7 +343,6 @@ async function checkServer() {
 
   if (bot || isConnecting) return;
   if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
-  if (Date.now() < privilegeCooldownUntil) return;
 
   try {
     const status = await util.status(CONFIG.host, CONFIG.port, { timeout: 5000 });
