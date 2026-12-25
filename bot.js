@@ -175,6 +175,52 @@ async function autoEat() {
   }
 }
 
+const events = [];
+let frozen = false;
+let goal = null; // { label, pos: () => position }
+let retryCount = 0;
+let retryTimer = null;
+let stableTimer = null;
+
+function addEvent(text) {
+  events.push(`[${new Date().toLocaleTimeString('en-IN', { timeZone: CONFIG.timezone })}] ${text}`);
+  if (events.length > 50) events.shift();
+}
+
+function stopGoal() {
+  goal = null;
+  if (bot) bot.clearControlStates();
+}
+
+setInterval(() => {
+  if (!goal || !bot?.entity || bot.isSleeping || frozen) return;
+  const target = goal.pos();
+  if (!target) return bot.clearControlStates();
+  const near = bot.entity.position.distanceTo(target) <= (goal.label === 'home' ? 1.5 : 3);
+  if (near) {
+    bot.clearControlStates();
+    if (goal.label === 'home') goal = null;
+    return;
+  }
+  bot.lookAt(target.offset(0, 1.6, 0), true);
+  bot.setControlState('forward', true);
+  bot.setControlState('jump', Boolean(bot.entity.isCollidedHorizontally));
+}, 500);
+
+// Network drop par hi retry. Kick hone par retry nahi.
+function scheduleRetry() {
+  clearTimeout(retryTimer);
+  if (autoJoinPaused || retryCount >= 5) return;
+  retryCount += 1;
+  pushLog(`Reconnect try ${retryCount}/5, ${retryCount * 15}s baad.`);
+  retryTimer = setTimeout(() => startBot(false), retryCount * 15000);
+}
+
+process.on('SIGTERM', () => {
+  stopBot('Server shutdown');
+  setTimeout(() => process.exit(0), 500);
+});
+
 function getNextUsername() {
   if (!USERNAMES.length) return activeUsername;
   currentNameIndex = (currentNameIndex + 1) % USERNAMES.length;
@@ -212,6 +258,9 @@ function formatTime(totalSec) {
 }
 
 function clearTimers() {
+  goal = null;
+  clearTimeout(stableTimer);
+  clearTimeout(retryTimer);
   if (behaviorTimer) {
     clearTimeout(behaviorTimer);
     behaviorTimer = null;
@@ -440,7 +489,7 @@ async function trySleepAtNight() {
 }
 
 function randomRoamStep() {
-  if (!bot || !bot.entity || bot.isSleeping || isBedCycleRunning) return;
+  if (!bot || !bot.entity || bot.isSleeping || isBedCycleRunning || frozen || goal) return;
 
   const directions = ['forward', 'back', 'left', 'right'];
   const dir = directions[randomBetween(0, directions.length - 1)];
@@ -517,6 +566,8 @@ function startBot(force = false) {
 
   current.on('kicked', (reason) => {
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
+    current.wasKicked = true;
+    addEvent(`Kicked: ${text}`);
     pushLog(`Server ne kick kiya: ${text}`);
     sendAlert(`${current.username} kick hua: ${text}`);
   });
@@ -525,6 +576,8 @@ function startBot(force = false) {
     isConnecting = false;
     homePos = bot.entity?.position?.clone() || null;
     bot.on('health', autoEat);
+    stableTimer = setTimeout(() => { retryCount = 0; }, 60000);
+    addEvent(`${current.username} connected`);
     pushLog(`${activeUsername} spawn ho gaya. Gamemode: ${bot.game.gameMode}`);
 
     if (switchOnPrivilegeEnabled && (bot.game.gameMode === 'creative' || isBotOp(bot))) {
@@ -540,10 +593,12 @@ function startBot(force = false) {
     bot.on('playerJoined', (player) => {
       if (!player || player.username === bot?.username) return;
       pushLog(`Player join hua: ${player.username}`);
+      addEvent(`${player.username} joined`);
       startPlayerCountdown(player.username);
     });
 
-    bot.on('playerLeft', () => {
+    bot.on('playerLeft', (player) => {
+      addEvent(`${player.username} left`);
       if (countdownInterval && getRealPlayers().length === 0) {
         clearInterval(countdownInterval);
         countdownInterval = null;
@@ -604,8 +659,10 @@ function startBot(force = false) {
     clearTimers();
     placedBedPos = null;
     pushLog(`Bot disconnected: ${reason}`);
+    addEvent(`Disconnected: ${reason}`);
     bot = null;
     isConnecting = false;
+    if (!current.wasKicked && reason !== 'disconnect.quitting') scheduleRetry();
   });
 
   bot.on('error', (err) => {
@@ -616,6 +673,8 @@ function startBot(force = false) {
     clearTimers();
     pushLog(`Bot error: ${err.message}`);
     sendAlert(`Bot error: ${err.message}`);
+    addEvent(`Error: ${err.message}`);
+    if (!current.wasKicked) setTimeout(scheduleRetry, 0);
     bot = null;
     isConnecting = false;
   });
@@ -752,6 +811,10 @@ http.createServer((req, res) => {
       quietHours: isQuietHours(),
       gameMode: bot?.game?.gameMode || null,
       health: bot?.health ?? null,
+      frozen,
+      goal: goal?.label || null,
+      events,
+      inventory: (bot?.inventory?.slots || []).filter(Boolean).map((i) => ({ name: i.name, count: i.count })),
       food: bot?.food ?? null,
       position: bot?.entity?.position ? bot.entity.position.floored() : null,
       countdownRemainingSec: countdownEndTime
@@ -793,6 +856,35 @@ http.createServer((req, res) => {
     parseJsonBody(req, async (parsed) => {
       const action = parsed.action;
       res.on('finish', saveSettings);
+
+      if (action === 'emergency') {
+        frozen = !frozen;
+        stopGoal();
+        pushLog(frozen ? 'Emergency stop: movement band.' : 'Movement resume.');
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (['move', 'follow', 'go_home', 'stop_moving'].includes(action)) {
+        const fail = (error) => sendJson(res, 400, { error });
+        if (!bot?.entity) return fail('Bot connected nahi hai.');
+        if (action !== 'stop_moving' && frozen) return fail('Pehle Emergency Stop hatayein.');
+        stopGoal();
+        if (action === 'move') {
+          if (!['forward', 'back', 'left', 'right', 'jump'].includes(parsed.dir)) return fail('Galat direction.');
+          bot.setControlState(parsed.dir, true);
+          setTimeout(() => bot?.clearControlStates(), 700);
+        } else if (action === 'follow') {
+          const name = String(parsed.name || '');
+          if (!bot.players[name]?.entity) return fail('Player aas-paas nahi dikh raha.');
+          goal = { label: name, pos: () => bot?.players[name]?.entity?.position };
+        } else if (action === 'go_home') {
+          if (!homePos) return fail('Spawn position nahi mili.');
+          goal = { label: 'home', pos: () => homePos };
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
 
       if (action === 'rotate') {
         getNextUsername();
