@@ -26,7 +26,7 @@ const USERNAMES = [
 ];
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
+  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false,
   auth: process.env.MC_AUTH || 'offline',
@@ -40,7 +40,7 @@ const CONFIG = {
   privilegeSwitchCooldownMs: 8000
 };
 
-const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'change-this-password';
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'survival8496';
 
 let currentNameIndex = 0;
 let activeUsername = USERNAMES[currentNameIndex];
