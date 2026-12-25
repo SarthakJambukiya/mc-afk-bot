@@ -2,15 +2,14 @@ const http = require('http');
 const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
-// 20 normal-looking usernames ki list (bari-bari rotate honge)
 const USERNAMES = [
   'solarplay',
-  'Rohan_MC',
+  'Rohan_mc',
   'AaravPlays',
   'Karan_YT',
   'VikramCraft',
   'Nikhil_X',
-  'DevMiner',
+  'devminer',
   'Siddharth07',
   'ArjunBlock',
   'Priya_Builds',
@@ -21,50 +20,62 @@ const USERNAMES = [
   'Tushar_99',
   'Yash_Live',
   'OmkarPlays',
-  'Kunal_XD',
+  'KUNAL_XD',
   'Rajveer_MC',
   'AnkitMiner'
 ];
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
+  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
   port: Number(process.env.MC_PORT || 25565),
-  version: process.env.MC_VERSION || false, // false = auto-detect, ya '1.21.1'
-  auth: process.env.MC_AUTH || 'offline',     // 'offline' ya 'microsoft'
+  version: process.env.MC_VERSION || false,
+  auth: process.env.MC_AUTH || 'offline',
   timezone: process.env.TZ_NAME || 'Asia/Kolkata',
-  sleepStartHour: 22, // 10:00 PM real time
-  sleepEndHour: 6,    // 6:00 AM real time
+  sleepStartHour: 22,
+  sleepEndHour: 6,
   checkInterval: 10000,
-  countdownSeconds: 300,      // 5 minutes
-  timerAnnounceInterval: 20,  // har 20 seconds mein chat timer
-  postCountdownCooldownMs: 15000
+  countdownSeconds: 300,
+  timerAnnounceInterval: 20,
+  postCountdownCooldownMs: 15000,
+  privilegeSwitchCooldownMs: 8000
 };
+
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'change-this-password';
 
 let currentNameIndex = 0;
 let activeUsername = USERNAMES[currentNameIndex];
 
 let bot = null;
 let isConnecting = false;
+let isSwitchingPrivilege = false;
+let autoJoinPaused = false;
+let switchOnPrivilegeEnabled = true;
+
 let behaviorTimer = null;
 let reconnectTimer = null;
 let countdownInterval = null;
 let countdownEndTime = null;
 let isSleepingRoutine = false;
 let countdownEndedAt = 0;
+let privilegeCooldownUntil = 0;
 
-// Render ke liye HTTP keep-alive server
-const port = process.env.PORT || 3000;
-http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('MC AFK Bot is running');
-}).listen(port, () => {
-  console.log(`Keep-alive server listening on port ${port}`);
-});
+const recentLogs = [];
+
+function pushLog(msg) {
+  const stamp = new Date().toLocaleTimeString('en-IN', {
+    timeZone: CONFIG.timezone,
+    hour12: false
+  });
+  const line = `[${stamp}] ${msg}`;
+  recentLogs.push(line);
+  if (recentLogs.length > 200) recentLogs.shift();
+  console.log(line);
+}
 
 function getNextUsername() {
   currentNameIndex = (currentNameIndex + 1) % USERNAMES.length;
   activeUsername = USERNAMES[currentNameIndex];
-  console.log(`Next reconnect username set to: ${activeUsername}`);
+  pushLog(`Next username set to: ${activeUsername}`);
   return activeUsername;
 }
 
@@ -108,8 +119,39 @@ function clearTimers() {
   }
   countdownEndTime = null;
   if (bot) {
-    bot.clearControlStates();
+    try {
+      bot.clearControlStates();
+    } catch (_) {}
   }
+}
+
+function isBotOp(clientBot) {
+  const player = clientBot?.players?.[clientBot.username];
+  if (!player) return false;
+  return Boolean(
+    player.isOp ||
+    (typeof player.permissionLevel === 'number' && player.permissionLevel >= 2)
+  );
+}
+
+function switchOnPrivilege(reason) {
+  if (!bot || isSwitchingPrivilege || !switchOnPrivilegeEnabled) return;
+  isSwitchingPrivilege = true;
+
+  const current = bot;
+  const prevName = current.username;
+  pushLog(`[${prevName}] OP/Creative detect hua (${reason}). Agle naam par switch kar raha hai...`);
+
+  getNextUsername();
+  privilegeCooldownUntil = Date.now() + CONFIG.privilegeSwitchCooldownMs;
+  clearTimers();
+  bot = null;
+  isConnecting = false;
+
+  try {
+    current.removeAllListeners();
+    current.quit(reason);
+  } catch (_) {}
 }
 
 function getRealPlayers() {
@@ -118,7 +160,7 @@ function getRealPlayers() {
 }
 
 function startPlayerCountdown(playerName) {
-  if (countdownInterval) return;
+  if (countdownInterval || !bot) return;
 
   try {
     bot.chat(`Welcome, ${playerName}! 5 minute ka countdown start ho gaya hai.`);
@@ -161,12 +203,12 @@ function schedulePeriodicReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   const minutes = randomBetween(50, 60);
   const ms = minutes * 60 * 1000;
-  console.log(`Normal reconnect (with new name) scheduled in ${minutes} minutes.`);
+  pushLog(`Normal reconnect (with new name) scheduled in ${minutes} minutes.`);
 
   reconnectTimer = setTimeout(() => {
     if (!bot) return;
-    console.log('Periodic reconnect: naam change karke rejoin kar raha hai...');
-    getNextUsername(); // agla username set karo
+    pushLog('Periodic reconnect: naam change karke rejoin kar raha hai...');
+    getNextUsername();
     clearTimers();
     bot.quit('Periodic 50-60 min reconnect');
   }, ms);
@@ -213,7 +255,7 @@ async function trySleepAtNight() {
     }
 
     await bot.sleep(bed);
-    console.log('Raat ho gayi, bot bed par so gaya.');
+    pushLog('Raat ho gayi, bot bed par so gaya.');
   } catch (_) {
     // Bed occupied/unreachable ho to ignore
   } finally {
@@ -241,7 +283,7 @@ function randomRoamStep() {
     if (!bot) return;
     bot.clearControlStates();
     if (Math.random() < 0.3) {
-      bot.swingArm('right'); // sirf air swing, block break nahi
+      bot.swingArm('right');
     }
   }, moveMs);
 }
@@ -255,7 +297,7 @@ function scheduleNextAction() {
     if (!bot) return;
 
     if (isQuietHours()) {
-      console.log('10:00 PM+ real time: bot leave kar raha hai.');
+      pushLog('10:00 PM+ real time: bot leave kar raha hai.');
       clearTimers();
       bot.quit('Quiet hours (10 PM - 6 AM IST)');
       return;
@@ -271,12 +313,15 @@ function scheduleNextAction() {
   }, delay);
 }
 
-function startBot() {
-  if (bot || isConnecting || isQuietHours()) return;
-  if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
+function startBot(force = false) {
+  if (bot || isConnecting) return;
+  if (!force && (autoJoinPaused || isQuietHours())) return;
+  if (!force && Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
+  if (!force && Date.now() < privilegeCooldownUntil) return;
 
   isConnecting = true;
-  console.log(`Bot join kar raha hai as: ${activeUsername}`);
+  isSwitchingPrivilege = false;
+  pushLog(`Bot join kar raha hai as: ${activeUsername}`);
 
   bot = mineflayer.createBot({
     host: CONFIG.host,
@@ -288,7 +333,12 @@ function startBot() {
 
   bot.once('spawn', () => {
     isConnecting = false;
-    console.log(`${activeUsername} spawn ho gaya.`);
+    pushLog(`${activeUsername} spawn ho gaya. Gamemode: ${bot.game.gameMode}`);
+
+    if (switchOnPrivilegeEnabled && (bot.game.gameMode === 'creative' || isBotOp(bot))) {
+      switchOnPrivilege('Spawned as OP/Creative');
+      return;
+    }
 
     const existingPlayers = getRealPlayers();
     if (existingPlayers.length > 0) {
@@ -297,8 +347,36 @@ function startBot() {
 
     bot.on('playerJoined', (player) => {
       if (!player || player.username === activeUsername) return;
-      console.log(`Player join hua: ${player.username}`);
+      pushLog(`Player join hua: ${player.username}`);
       startPlayerCountdown(player.username);
+    });
+
+    bot.on('game', () => {
+      if (!bot || isSwitchingPrivilege || !switchOnPrivilegeEnabled) return;
+      if (bot.game.gameMode === 'creative') {
+        switchOnPrivilege('Gamemode changed to creative');
+      }
+    });
+
+    bot.on('playerUpdated', (player) => {
+      if (!bot || isSwitchingPrivilege || !switchOnPrivilegeEnabled) return;
+      if (!player || player.username !== activeUsername) return;
+      if (isBotOp(bot)) {
+        switchOnPrivilege('Player became OP');
+      }
+    });
+
+    bot.on('message', (jsonMsg) => {
+      if (!bot || isSwitchingPrivilege || !switchOnPrivilegeEnabled) return;
+      const text = jsonMsg.toString().toLowerCase();
+      const u = activeUsername.toLowerCase();
+      if (
+        text.includes(`made ${u} a server operator`) ||
+        text.includes(`opped ${u}`) ||
+        (text.includes('creative') && (text.includes(u) || text.includes('own game mode')))
+      ) {
+        switchOnPrivilege('OP/Creative detected via chat');
+      }
     });
 
     bot.on('time', () => {
@@ -308,7 +386,7 @@ function startBot() {
     });
 
     bot.on('wake', () => {
-      console.log('Subah ho gayi, bot bed se uth gaya.');
+      pushLog('Subah ho gayi, bot bed se uth gaya.');
       scheduleNextAction();
     });
 
@@ -318,44 +396,176 @@ function startBot() {
 
   bot.on('end', (reason) => {
     clearTimers();
-    console.log('Bot disconnected:', reason);
+    pushLog(`Bot disconnected: ${reason}`);
     bot = null;
     isConnecting = false;
   });
 
   bot.on('error', (err) => {
     clearTimers();
-    console.log('Bot error:', err.message);
+    pushLog(`Bot error: ${err.message}`);
     bot = null;
     isConnecting = false;
   });
 }
 
+function stopBot(reason = 'Manual disconnect from dashboard') {
+  clearTimers();
+  isConnecting = false;
+  if (bot) {
+    const current = bot;
+    bot = null;
+    try {
+      current.removeAllListeners();
+      current.quit(reason);
+    } catch (_) {}
+    pushLog(`Bot disconnected: ${reason}`);
+  }
+}
+
 async function checkServer() {
   if (isQuietHours()) {
     if (bot) {
-      console.log('Quiet hours start: bot disconnect kar raha hai.');
-      clearTimers();
-      bot.quit('Quiet hours');
+      pushLog('Quiet hours start: bot disconnect kar raha hai.');
+      stopBot('Quiet hours (10 PM - 6 AM IST)');
     }
     return;
   }
 
-  if (bot || isConnecting) return;
+  if (autoJoinPaused || bot || isConnecting) return;
   if (Date.now() - countdownEndedAt < CONFIG.postCountdownCooldownMs) return;
+  if (Date.now() < privilegeCooldownUntil) return;
 
   try {
     const status = await util.status(CONFIG.host, CONFIG.port, { timeout: 5000 });
     const online = status.players.online;
-    console.log(`Online players: ${online}`);
+    pushLog(`Online players: ${online}`);
 
     if (online === 0) {
-      startBot();
+      startBot(false);
     }
   } catch (err) {
-    console.log('Server check failed:', err.message);
+    pushLog(`Server check failed: ${err.message}`);
   }
 }
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, x-bot-password'
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function isAuthorized(req) {
+  return req.headers['x-bot-password'] === DASHBOARD_PASSWORD;
+}
+
+const serverPort = process.env.PORT || 3000;
+http.createServer((req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+
+  if (req.method === 'OPTIONS') {
+    sendJson(res, 204, {});
+    return;
+  }
+
+  // UptimeRobot ke liye open keep-alive endpoint
+  if (req.method === 'GET' && (urlPath === '/' || urlPath === '/health')) {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('MC AFK Bot is running');
+    return;
+  }
+
+  if (urlPath === '/api/status' && req.method === 'GET') {
+    if (!isAuthorized(req)) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+    sendJson(res, 200, {
+      activeUsername,
+      currentNameIndex,
+      connected: Boolean(bot),
+      isConnecting,
+      autoJoinPaused,
+      switchOnPrivilegeEnabled,
+      quietHours: isQuietHours(),
+      gameMode: bot?.game?.gameMode || null,
+      countdownRemainingSec: countdownEndTime
+        ? Math.max(0, Math.ceil((countdownEndTime - Date.now()) / 1000))
+        : 0,
+      usernames: USERNAMES,
+      logs: recentLogs
+    });
+    return;
+  }
+
+  if (urlPath === '/api/action' && req.method === 'POST') {
+    if (!isAuthorized(req)) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk.toString();
+      if (body.length > 1e5) req.destroy();
+    });
+    req.on('end', () => {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body || '{}');
+      } catch (_) {}
+
+      const action = parsed.action;
+
+      if (action === 'rotate') {
+        getNextUsername();
+        stopBot('Manual rotate');
+        setTimeout(() => startBot(true), 1200);
+        sendJson(res, 200, { ok: true, activeUsername });
+        return;
+      }
+
+      if (action === 'start') {
+        autoJoinPaused = false;
+        startBot(true);
+        sendJson(res, 200, { ok: true, connected: Boolean(bot) });
+        return;
+      }
+
+      if (action === 'stop') {
+        stopBot('Manual stop');
+        sendJson(res, 200, { ok: true, connected: false });
+        return;
+      }
+
+      if (action === 'toggle_pause') {
+        autoJoinPaused = !autoJoinPaused;
+        pushLog(`Auto-join ${autoJoinPaused ? 'paused' : 'resumed'} via dashboard.`);
+        sendJson(res, 200, { ok: true, autoJoinPaused });
+        return;
+      }
+
+      if (action === 'toggle_privilege_switch') {
+        switchOnPrivilegeEnabled = !switchOnPrivilegeEnabled;
+        pushLog(`OP/Creative auto-switch ${switchOnPrivilegeEnabled ? 'enabled' : 'disabled'}.`);
+        sendJson(res, 200, { ok: true, switchOnPrivilegeEnabled });
+        return;
+      }
+
+      sendJson(res, 400, { error: 'Invalid action' });
+    });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not found');
+}).listen(serverPort, () => {
+  pushLog(`Keep-alive & API server listening on port ${serverPort}`);
+});
 
 checkServer();
 setInterval(checkServer, CONFIG.checkInterval);
