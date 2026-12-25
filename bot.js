@@ -1,4 +1,5 @@
 const http = require('http');
+const fs = require('fs');
 const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
@@ -35,7 +36,7 @@ const INITIAL_USERNAMES = [
 let USERNAMES = [...INITIAL_USERNAMES];
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
+  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false,
   auth: process.env.MC_AUTH || 'offline',
@@ -44,12 +45,19 @@ const CONFIG = {
   sleepEndHour: 6,
   checkInterval: 10000,
   countdownSeconds: 300,
-  timerAnnounceInterval: 20,
+  timerAnnounceInterval: 60,
   postCountdownCooldownMs: 15000,
   privilegeSwitchCooldownMs: 8000
 };
 
-const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'change-this-password';
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD;
+if (!DASHBOARD_PASSWORD) {
+  console.error('DASHBOARD_PASSWORD environment variable set karein.');
+  process.exit(1);
+}
+const USERNAME_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
+const failedLogins = new Map();
+let lastAutoSleepAttempt = 0;
 
 let currentNameIndex = 0;
 let activeUsername = USERNAMES[currentNameIndex];
@@ -101,11 +109,82 @@ function recordChat(sender, text) {
   if (chatHistory.length > 100) chatHistory.shift();
 }
 
+const DATA_FILE = process.env.DATA_FILE || './settings.json';
+const SAVED_KEYS = ['sleepStartHour', 'sleepEndHour', 'countdownSeconds', 'timerAnnounceInterval'];
+let homePos = null;
+let isEating = false;
+
+function saveSettings() {
+  const config = Object.fromEntries(SAVED_KEYS.map((k) => [k, CONFIG[k]]));
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify({
+      usernames: USERNAMES, activeUsername, config, autoJoinPaused,
+      autoReconnectEnabled, switchOnPrivilegeEnabled, nightBedCycleEnabled
+    }, null, 2));
+  } catch (err) {
+    pushLog(`Settings save fail: ${err.message}`);
+  }
+}
+
+function loadSettings() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return;
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    if (Array.isArray(d.usernames) && d.usernames.length) USERNAMES = d.usernames;
+    currentNameIndex = Math.max(0, USERNAMES.indexOf(d.activeUsername));
+    activeUsername = USERNAMES[currentNameIndex];
+    for (const k of SAVED_KEYS) if (Number.isFinite(d.config?.[k])) CONFIG[k] = d.config[k];
+    autoJoinPaused = d.autoJoinPaused ?? autoJoinPaused;
+    autoReconnectEnabled = d.autoReconnectEnabled ?? autoReconnectEnabled;
+    switchOnPrivilegeEnabled = d.switchOnPrivilegeEnabled ?? switchOnPrivilegeEnabled;
+    nightBedCycleEnabled = d.nightBedCycleEnabled ?? nightBedCycleEnabled;
+    pushLog('Saved settings load ho gayi.');
+  } catch (err) {
+    pushLog(`Settings load fail: ${err.message}`);
+  }
+}
+
+async function sendAlert(text) {
+  const { DISCORD_WEBHOOK_URL: discord, TELEGRAM_BOT_TOKEN: token, TELEGRAM_CHAT_ID: chatId } = process.env;
+  const post = async (url, body) => {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) pushLog(`Alert fail: HTTP ${res.status}`);
+    } catch (err) {
+      pushLog(`Alert fail: ${err.message}`);
+    }
+  };
+  if (discord) await post(discord, { content: text.slice(0, 1900), allowed_mentions: { parse: [] } });
+  if (token && chatId) await post(`https://api.telegram.org/bot${token}/sendMessage`, { chat_id: chatId, text: text.slice(0, 4000) });
+}
+
+async function autoEat() {
+  if (!bot || isEating || isBedCycleRunning || bot.isSleeping || bot.food >= 14) return;
+  const avoid = ['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish', 'chicken', 'chorus_fruit'];
+  const food = bot.inventory.items().find((i) => bot.registry.foodsByName[i.name] && !avoid.includes(i.name));
+  if (!food) return;
+  isEating = true;
+  try {
+    await bot.equip(food, 'hand');
+    await bot.consume();
+    pushLog(`Khana khaya: ${food.name}`);
+  } catch (err) {
+    pushLog(`Auto-eat fail: ${err.message}`);
+  } finally {
+    isEating = false;
+  }
+}
+
 function getNextUsername() {
   if (!USERNAMES.length) return activeUsername;
   currentNameIndex = (currentNameIndex + 1) % USERNAMES.length;
   activeUsername = USERNAMES[currentNameIndex];
   pushLog(`Next username set to: ${activeUsername}`);
+  saveSettings();
   return activeUsername;
 }
 
@@ -113,14 +192,16 @@ function getCurrentHourInTimezone() {
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone: CONFIG.timezone,
     hour: '2-digit',
-    hour12: false
+    hourCycle: 'h23'
   });
   return Number(formatter.format(new Date()));
 }
 
 function isQuietHours() {
   const hour = getCurrentHourInTimezone();
-  return hour >= CONFIG.sleepStartHour || hour < CONFIG.sleepEndHour;
+  const s = CONFIG.sleepStartHour;
+  const e = CONFIG.sleepEndHour;
+  return s > e ? (hour >= s || hour < e) : (hour >= s && hour < e);
 }
 
 function randomBetween(min, max) {
@@ -181,13 +262,14 @@ function switchOnPrivilege(reason) {
 
   try {
     current.removeAllListeners();
+      current.on('error', () => {});
     current.quit(reason);
   } catch (_) {}
 }
 
 function getRealPlayers() {
   if (!bot || !bot.players) return [];
-  return Object.keys(bot.players).filter((name) => name !== activeUsername);
+  return Object.keys(bot.players).filter((name) => name !== bot.username);
 }
 
 function sendBotChat(message) {
@@ -196,7 +278,6 @@ function sendBotChat(message) {
   if (!clean) return false;
   try {
     bot.chat(clean);
-    recordChat(activeUsername, clean);
     return true;
   } catch (_) {
     return false;
@@ -206,7 +287,7 @@ function sendBotChat(message) {
 function startPlayerCountdown(playerName = 'Player') {
   if (countdownInterval || !bot) return;
 
-  sendBotChat(`Welcome, ${playerName}! 5 minute ka countdown start ho gaya hai.`);
+  sendBotChat(`Welcome, ${playerName}! ${formatTime(CONFIG.countdownSeconds)} ka countdown start ho gaya hai.`);
   countdownEndTime = Date.now() + CONFIG.countdownSeconds * 1000;
 
   countdownInterval = setInterval(() => {
@@ -222,11 +303,11 @@ function startPlayerCountdown(playerName = 'Player') {
       clearInterval(countdownInterval);
       countdownInterval = null;
       countdownEndedAt = Date.now();
-      sendBotChat('5 minute complete! Main disconnect ho raha hoon.');
+      sendBotChat('Countdown complete! Main disconnect ho raha hoon.');
       setTimeout(() => {
         if (bot) {
           clearTimers();
-          bot.quit('5-minute player countdown complete');
+          bot.quit('Player countdown complete');
         }
       }, 400);
       return;
@@ -300,10 +381,6 @@ async function placeBedAndSleep(force = false) {
   isBedCycleRunning = true;
   isSleepingRoutine = true;
 
-  if (behaviorTimer) {
-    clearTimeout(behaviorTimer);
-    behaviorTimer = null;
-  }
   bot.clearControlStates();
 
   try {
@@ -360,13 +437,14 @@ async function trySleepAtNight() {
 
   const timeOfDay = bot.time ? bot.time.timeOfDay : 0;
   const isNight = timeOfDay >= 12541 && timeOfDay <= 23459;
-  if (!isNight) return;
+  if (!isNight || Date.now() - lastAutoSleepAttempt < 30000) return;
+  lastAutoSleepAttempt = Date.now();
 
   await placeBedAndSleep(false);
 }
 
 function randomRoamStep() {
-  if (!bot || !bot.entity || bot.isSleeping) return;
+  if (!bot || !bot.entity || bot.isSleeping || isBedCycleRunning) return;
 
   const directions = ['forward', 'back', 'left', 'right'];
   const dir = directions[randomBetween(0, directions.length - 1)];
@@ -374,9 +452,15 @@ function randomRoamStep() {
 
   const yaw = Math.random() * Math.PI * 2;
   const pitch = (Math.random() - 0.5) * 0.6;
-  bot.look(yaw, pitch, false);
+  // Spawn se 8 block door ho to wapas usi taraf chalo
+  const far = homePos && bot.entity.position.distanceTo(homePos) > 8;
+  if (far) {
+    bot.lookAt(homePos.offset(0, 1.6, 0), true);
+  } else {
+    bot.look(yaw, pitch, false);
+  }
 
-  bot.setControlState(dir, true);
+  bot.setControlState(far ? 'forward' : dir, true);
   if (Math.random() < 0.35) {
     bot.setControlState('jump', true);
   }
@@ -433,9 +517,18 @@ function startBot(force = false) {
     version: CONFIG.version || false,
     auth: CONFIG.auth
   });
+  const current = bot;
+
+  current.on('kicked', (reason) => {
+    const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
+    pushLog(`Server ne kick kiya: ${text}`);
+    sendAlert(`${current.username} kick hua: ${text}`);
+  });
 
   bot.once('spawn', () => {
     isConnecting = false;
+    homePos = bot.entity?.position?.clone() || null;
+    bot.on('health', autoEat);
     pushLog(`${activeUsername} spawn ho gaya. Gamemode: ${bot.game.gameMode}`);
 
     if (switchOnPrivilegeEnabled && (bot.game.gameMode === 'creative' || isBotOp(bot))) {
@@ -449,9 +542,18 @@ function startBot(force = false) {
     }
 
     bot.on('playerJoined', (player) => {
-      if (!player || player.username === activeUsername) return;
+      if (!player || player.username === bot?.username) return;
       pushLog(`Player join hua: ${player.username}`);
       startPlayerCountdown(player.username);
+    });
+
+    bot.on('playerLeft', () => {
+      if (countdownInterval && getRealPlayers().length === 0) {
+        clearInterval(countdownInterval);
+        countdownInterval = null;
+        countdownEndTime = null;
+        pushLog('Sab players chale gaye, countdown cancel.');
+      }
     });
 
     bot.on('game', () => {
@@ -502,6 +604,7 @@ function startBot(force = false) {
   });
 
   bot.on('end', (reason) => {
+    if (bot !== current) return;
     clearTimers();
     placedBedPos = null;
     pushLog(`Bot disconnected: ${reason}`);
@@ -510,8 +613,13 @@ function startBot(force = false) {
   });
 
   bot.on('error', (err) => {
+    if (bot !== current) {
+      pushLog(`Old connection error: ${err.message}`);
+      return;
+    }
     clearTimers();
     pushLog(`Bot error: ${err.message}`);
+    sendAlert(`Bot error: ${err.message}`);
     bot = null;
     isConnecting = false;
   });
@@ -526,6 +634,7 @@ function stopBot(reason = 'Manual disconnect from dashboard') {
     bot = null;
     try {
       current.removeAllListeners();
+      current.on('error', () => {});
       current.quit(reason);
     } catch (_) {}
     pushLog(`Bot disconnected: ${reason}`);
@@ -571,8 +680,31 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function isAuthorized(req) {
-  return req.headers['x-bot-password'] === DASHBOARD_PASSWORD;
+// 10 galat password ke baad 15 minute ka block
+function checkAuth(req, res) {
+  const ip = req.headers['cf-connecting-ip'] ||
+    String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+    req.socket.remoteAddress;
+  const now = Date.now();
+  let entry = failedLogins.get(ip);
+  if (entry && now > entry.resetAt) {
+    failedLogins.delete(ip);
+    entry = undefined;
+  }
+  if (entry && entry.count >= 10) {
+    sendJson(res, 429, { error: 'Bahut zyada galat attempts. 15 minute baad try karein.' });
+    return false;
+  }
+  const given = req.headers['x-bot-password'];
+  if (given === DASHBOARD_PASSWORD) {
+    failedLogins.delete(ip);
+    return true;
+  }
+  if (given) {
+    failedLogins.set(ip, { count: (entry?.count || 0) + 1, resetAt: entry?.resetAt || now + 15 * 60 * 1000 });
+  }
+  sendJson(res, 401, { error: 'Unauthorized' });
+  return false;
 }
 
 function parseJsonBody(req, callback) {
@@ -606,10 +738,7 @@ http.createServer((req, res) => {
   }
 
   if (urlPath === '/api/status' && req.method === 'GET') {
-    if (!isAuthorized(req)) {
-      sendJson(res, 401, { error: 'Unauthorized' });
-      return;
-    }
+    if (!checkAuth(req, res)) return;
     sendJson(res, 200, {
       host: CONFIG.host,
       port: CONFIG.port,
@@ -626,6 +755,9 @@ http.createServer((req, res) => {
       switchOnPrivilegeEnabled,
       quietHours: isQuietHours(),
       gameMode: bot?.game?.gameMode || null,
+      health: bot?.health ?? null,
+      food: bot?.food ?? null,
+      position: bot?.entity?.position ? bot.entity.position.floored() : null,
       countdownRemainingSec: countdownEndTime
         ? Math.max(0, Math.ceil((countdownEndTime - Date.now()) / 1000))
         : 0,
@@ -647,28 +779,24 @@ http.createServer((req, res) => {
   }
 
   if (urlPath === '/api/config' && req.method === 'POST') {
-    if (!isAuthorized(req)) {
-      sendJson(res, 401, { error: 'Unauthorized' });
-      return;
-    }
+    if (!checkAuth(req, res)) return;
     parseJsonBody(req, (parsed) => {
       if (typeof parsed.sleepStartHour === 'number') CONFIG.sleepStartHour = Math.max(0, Math.min(23, parsed.sleepStartHour));
       if (typeof parsed.sleepEndHour === 'number') CONFIG.sleepEndHour = Math.max(0, Math.min(23, parsed.sleepEndHour));
       if (typeof parsed.countdownSeconds === 'number') CONFIG.countdownSeconds = Math.max(10, Math.min(3600, parsed.countdownSeconds));
       if (typeof parsed.timerAnnounceInterval === 'number') CONFIG.timerAnnounceInterval = Math.max(5, Math.min(300, parsed.timerAnnounceInterval));
       pushLog('Config updated via dashboard.');
+      saveSettings();
       sendJson(res, 200, { ok: true, config: CONFIG });
     });
     return;
   }
 
   if (urlPath === '/api/action' && req.method === 'POST') {
-    if (!isAuthorized(req)) {
-      sendJson(res, 401, { error: 'Unauthorized' });
-      return;
-    }
+    if (!checkAuth(req, res)) return;
     parseJsonBody(req, async (parsed) => {
       const action = parsed.action;
+      res.on('finish', saveSettings);
 
       if (action === 'rotate') {
         getNextUsername();
@@ -690,7 +818,11 @@ http.createServer((req, res) => {
 
       if (action === 'add_name' && parsed.username) {
         const clean = String(parsed.username).trim();
-        if (clean && !USERNAMES.includes(clean)) {
+        if (!USERNAME_PATTERN.test(clean)) {
+          sendJson(res, 400, { error: 'Username 3-16 characters ka ho: letters, numbers, _' });
+          return;
+        }
+        if (!USERNAMES.includes(clean)) {
           USERNAMES.push(clean);
           pushLog(`Added username: ${clean}`);
         }
@@ -700,10 +832,19 @@ http.createServer((req, res) => {
 
       if (action === 'remove_name' && parsed.username) {
         const target = String(parsed.username).trim();
-        if (USERNAMES.length > 1) {
+        if (USERNAMES.length > 1 && USERNAMES.includes(target)) {
+          const wasActive = target === activeUsername;
           USERNAMES = USERNAMES.filter((u) => u !== target);
-          currentNameIndex = currentNameIndex % USERNAMES.length;
-          activeUsername = USERNAMES[currentNameIndex];
+          if (wasActive) {
+            currentNameIndex = currentNameIndex % USERNAMES.length;
+            activeUsername = USERNAMES[currentNameIndex];
+            if (bot) {
+              stopBot('Active name removed');
+              setTimeout(() => startBot(true), 1200);
+            }
+          } else {
+            currentNameIndex = USERNAMES.indexOf(activeUsername);
+          }
           pushLog(`Removed username: ${target}`);
         }
         sendJson(res, 200, { ok: true, usernames: USERNAMES });
@@ -718,6 +859,7 @@ http.createServer((req, res) => {
       }
 
       if (action === 'stop') {
+        autoJoinPaused = true;
         stopBot('Manual stop');
         sendJson(res, 200, { ok: true, connected: false });
         return;
@@ -815,5 +957,6 @@ http.createServer((req, res) => {
   pushLog(`Keep-alive & API server listening on port ${serverPort}`);
 });
 
+loadSettings();
 checkServer();
 setInterval(checkServer, CONFIG.checkInterval);
