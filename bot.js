@@ -2,6 +2,13 @@ const http = require('http');
 const mineflayer = require('mineflayer');
 const util = require('minecraft-server-util');
 
+let PrismarineItem = null;
+try {
+  PrismarineItem = require('prismarine-item');
+} catch (_) {
+  PrismarineItem = null;
+}
+
 const INITIAL_USERNAMES = [
   'solarplay',
   'Rohan_mc',
@@ -53,6 +60,10 @@ let isSwitchingPrivilege = false;
 let autoJoinPaused = false;
 let autoReconnectEnabled = true;
 let switchOnPrivilegeEnabled = false;
+let nightBedCycleEnabled = true;
+
+let placedBedPos = null;
+let isBedCycleRunning = false;
 
 let behaviorTimer = null;
 let reconnectTimer = null;
@@ -65,7 +76,7 @@ let privilegeCooldownUntil = 0;
 let lastServerPingMs = null;
 let lastServerPlayers = [];
 let lastServerOnlineCount = null;
-let startedAt = Date.now();
+const startedAt = Date.now();
 
 const recentLogs = [];
 const chatHistory = [];
@@ -163,6 +174,7 @@ function switchOnPrivilege(reason) {
 
   getNextUsername();
   privilegeCooldownUntil = Date.now() + CONFIG.privilegeSwitchCooldownMs;
+  placedBedPos = null;
   clearTimers();
   bot = null;
   isConnecting = false;
@@ -245,6 +257,7 @@ function schedulePeriodicReconnect() {
     if (!bot || !autoReconnectEnabled) return;
     pushLog('Periodic reconnect: naam change karke rejoin kar raha hai...');
     getNextUsername();
+    placedBedPos = null;
     clearTimers();
     bot.quit('Periodic 50-60 min reconnect');
   }, ms);
@@ -262,17 +275,31 @@ function findNearbyBed() {
   });
 }
 
-async function trySleepAtNight() {
-  if (!bot || !bot.entity || isSleepingRoutine || bot.isSleeping) return;
+async function ensureBedInHotbar() {
+  if (!bot) return null;
+  const existing = bot.inventory.items().find((i) => i.name.endsWith('_bed'));
+  if (existing) return existing;
 
-  const timeOfDay = bot.time ? bot.time.timeOfDay : 0;
-  const isNight = timeOfDay >= 12541 && timeOfDay <= 23459;
-  if (!isNight) return;
+  if (
+    bot.game?.gameMode === 'creative' &&
+    bot.creative?.setInventorySlot &&
+    PrismarineItem
+  ) {
+    const bedItem = bot.registry.itemsByName.red_bed || bot.registry.itemsByName.white_bed;
+    if (bedItem) {
+      const Item = PrismarineItem(bot.registry);
+      await bot.creative.setInventorySlot(36, new Item(bedItem.id, 1));
+      return bot.inventory.items().find((i) => i.name.endsWith('_bed')) || null;
+    }
+  }
+  return null;
+}
 
-  const bed = findNearbyBed();
-  if (!bed) return;
-
+async function placeBedAndSleep(force = false) {
+  if (!bot || !bot.entity || isBedCycleRunning || bot.isSleeping) return;
+  isBedCycleRunning = true;
   isSleepingRoutine = true;
+
   if (behaviorTimer) {
     clearTimeout(behaviorTimer);
     behaviorTimer = null;
@@ -280,23 +307,62 @@ async function trySleepAtNight() {
   bot.clearControlStates();
 
   try {
-    const center = bed.position.offset(0.5, 0.5, 0.5);
-    await bot.lookAt(center, true);
+    let targetBed = findNearbyBed();
 
-    const dist = bot.entity.position.distanceTo(center);
-    if (dist > 2.5) {
-      bot.setControlState('forward', true);
-      await new Promise((r) => setTimeout(r, 700));
-      bot.clearControlStates();
+    if (!targetBed && (nightBedCycleEnabled || force)) {
+      const bedItem = await ensureBedInHotbar();
+      if (bedItem) {
+        await bot.equip(bedItem, 'hand');
+
+        const basePos = bot.entity.position.floored().offset(1, -1, 0);
+        const groundBlock = bot.blockAt(basePos);
+        const spaceBlock = bot.blockAt(basePos.offset(0, 1, 0));
+
+        if (groundBlock && groundBlock.boundingBox === 'block' && spaceBlock?.name === 'air') {
+          await bot.placeBlock(groundBlock, { x: 0, y: 1, z: 0 });
+          placedBedPos = basePos.offset(0, 1, 0);
+          pushLog(`Bed place kiya gaya at ${placedBedPos.x}, ${placedBedPos.y}, ${placedBedPos.z}`);
+          targetBed = bot.blockAt(placedBedPos);
+        }
+      }
     }
 
-    await bot.sleep(bed);
-    pushLog('Raat ho gayi, bot bed par so gaya.');
-  } catch (_) {
-    // Bed occupied/unreachable ho to ignore
+    if (targetBed) {
+      await bot.lookAt(targetBed.position.offset(0.5, 0.5, 0.5), true);
+      await bot.sleep(targetBed);
+      pushLog('Bot bed par so gaya.');
+    }
+  } catch (err) {
+    pushLog(`Bed cycle note: ${err.message}`);
   } finally {
+    isBedCycleRunning = false;
     isSleepingRoutine = false;
   }
+}
+
+async function breakPlacedBed() {
+  if (!bot || !placedBedPos) return;
+  try {
+    const block = bot.blockAt(placedBedPos);
+    if (block && block.name.endsWith('_bed') && bot.canDigBlock(block)) {
+      await bot.dig(block);
+      pushLog('Subah ke baad bed tod diya gaya.');
+    }
+  } catch (err) {
+    pushLog(`Bed break failed: ${err.message}`);
+  } finally {
+    placedBedPos = null;
+  }
+}
+
+async function trySleepAtNight() {
+  if (!bot || !bot.entity || isSleepingRoutine || bot.isSleeping) return;
+
+  const timeOfDay = bot.time ? bot.time.timeOfDay : 0;
+  const isNight = timeOfDay >= 12541 && timeOfDay <= 23459;
+  if (!isNight) return;
+
+  await placeBedAndSleep(false);
 }
 
 function randomRoamStep() {
@@ -357,6 +423,7 @@ function startBot(force = false) {
 
   isConnecting = true;
   isSwitchingPrivilege = false;
+  placedBedPos = null;
   pushLog(`Bot join kar raha hai as: ${activeUsername}`);
 
   bot = mineflayer.createBot({
@@ -424,8 +491,9 @@ function startBot(force = false) {
       }
     });
 
-    bot.on('wake', () => {
+    bot.on('wake', async () => {
       pushLog('Subah ho gayi, bot bed se uth gaya.');
+      await breakPlacedBed();
       scheduleNextAction();
     });
 
@@ -435,6 +503,7 @@ function startBot(force = false) {
 
   bot.on('end', (reason) => {
     clearTimers();
+    placedBedPos = null;
     pushLog(`Bot disconnected: ${reason}`);
     bot = null;
     isConnecting = false;
@@ -450,6 +519,7 @@ function startBot(force = false) {
 
 function stopBot(reason = 'Manual disconnect from dashboard') {
   clearTimers();
+  placedBedPos = null;
   isConnecting = false;
   if (bot) {
     const current = bot;
@@ -529,7 +599,6 @@ http.createServer((req, res) => {
     return;
   }
 
-  // UptimeRobot ke liye open keep-alive endpoint
   if (req.method === 'GET' && (urlPath === '/' || urlPath === '/health')) {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('MC AFK Bot is running');
@@ -550,6 +619,8 @@ http.createServer((req, res) => {
       connected: Boolean(bot),
       isConnecting,
       isSleeping: Boolean(bot?.isSleeping),
+      hasPlacedBed: Boolean(placedBedPos),
+      nightBedCycleEnabled,
       autoJoinPaused,
       autoReconnectEnabled,
       switchOnPrivilegeEnabled,
@@ -596,7 +667,7 @@ http.createServer((req, res) => {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
-    parseJsonBody(req, (parsed) => {
+    parseJsonBody(req, async (parsed) => {
       const action = parsed.action;
 
       if (action === 'rotate') {
@@ -675,6 +746,25 @@ http.createServer((req, res) => {
         switchOnPrivilegeEnabled = !switchOnPrivilegeEnabled;
         pushLog(`OP/Creative auto-switch ${switchOnPrivilegeEnabled ? 'enabled' : 'disabled'}.`);
         sendJson(res, 200, { ok: true, switchOnPrivilegeEnabled });
+        return;
+      }
+
+      if (action === 'toggle_bed_cycle') {
+        nightBedCycleEnabled = !nightBedCycleEnabled;
+        pushLog(`Night bed cycle ${nightBedCycleEnabled ? 'enabled' : 'disabled'}.`);
+        sendJson(res, 200, { ok: true, nightBedCycleEnabled });
+        return;
+      }
+
+      if (action === 'bed_sleep_now') {
+        await placeBedAndSleep(true);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (action === 'break_bed_now') {
+        await breakPlacedBed();
+        sendJson(res, 200, { ok: true });
         return;
       }
 
