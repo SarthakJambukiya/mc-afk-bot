@@ -49,7 +49,7 @@ let bot = null;
 let isConnecting = false;
 let isSwitchingPrivilege = false;
 let autoJoinPaused = false;
-let switchOnPrivilegeEnabled = true;
+let switchOnPrivilegeEnabled = false;
 
 let behaviorTimer = null;
 let reconnectTimer = null;
