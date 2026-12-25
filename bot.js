@@ -50,7 +50,7 @@ const CONFIG = {
   privilegeSwitchCooldownMs: 8000
 };
 
-const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD;
+const DASHBOARD_PASSWORD = process.env.survival8496;
 if (!DASHBOARD_PASSWORD) {
   console.error('DASHBOARD_PASSWORD environment variable set karein.');
   process.exit(1);
