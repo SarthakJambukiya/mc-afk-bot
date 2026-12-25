@@ -36,7 +36,7 @@ const INITIAL_USERNAMES = [
 let USERNAMES = [...INITIAL_USERNAMES];
 
 const CONFIG = {
-  host: process.env.MC_HOST || 'YOUR_SERVER_IP',
+  host: process.env.MC_HOST || 'mysticvalley668.mcsh.gg',
   port: Number(process.env.MC_PORT || 25565),
   version: process.env.MC_VERSION || false,
   auth: process.env.MC_AUTH || 'offline',
